@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { createServer } from "node:http";
-import { it } from "node:test";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { it, test } from "node:test";
 import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE } from "@earendil-works/pi-roam/v1";
 import { CodingApp, Project } from "@earendil-works/pi-roam/v1/coding";
 import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
@@ -17,7 +18,9 @@ import {
 	testModelProvider,
 	testServer,
 } from "@earendil-works/pi-roam/v1/testing";
-import { chromium, type Page } from "playwright";
+import { type Browser, chromium, type Page } from "playwright";
+import { pageAction } from "../browser-page.ts";
+import type { Command } from "../protocol.ts";
 import { localServer, pluginRoot } from "./plugin-root.ts";
 
 // Only the model is scripted. Its calls go through code mode, the session worker and the plugin's server facet.
@@ -200,5 +203,88 @@ it("opens an agent-controlled browser beside chat, suspends control and stages p
 		assert.deepEqual(server.pageErrors, []);
 	} finally {
 		await server.close(context);
+	}
+});
+
+// A tiny origin that answers 401 Basic for every request unless it carries the
+// expected credentials — so the test exercises a real auth challenge (prompt),
+// not just a header the server happens to accept.
+function protectedOrigin(user: string, pass: string): Server {
+	const expected = `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+	return createServer((req, res) => {
+		if (req.headers.authorization !== expected) {
+			res.writeHead(401, {
+				"WWW-Authenticate": 'Basic realm="test"',
+				"content-type": "text/html",
+			});
+			res.end("<h1>Denied</h1>");
+			return;
+		}
+		res.writeHead(200, { "content-type": "text/html" });
+		res.end("<h1>Secret</h1>");
+	});
+}
+
+async function listen(server: Server): Promise<number> {
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	return (server.address() as AddressInfo).port;
+}
+
+const navigate = (url: string): Command => ({ action: "navigate", url });
+
+// The plugin drives the full Chromium build (channel "chromium"), so the test does too.
+const launch = () => chromium.launch({ headless: true, channel: "chromium" });
+
+test("basic auth: embedded credentials answer the prompt and persist for the origin", async () => {
+	const server = protectedOrigin("alice", "s3cret");
+	const port = await listen(server);
+	const base = `127.0.0.1:${port}`;
+	let browser: Browser | undefined;
+	try {
+		browser = await launch();
+		const page = await (await browser.newContext()).newPage();
+
+		// Credentials ride in the first navigation URL.
+		await pageAction(page, navigate(`http://alice:s3cret@${base}/`), "/tmp");
+		assert.match(await page.content(), /Secret/, "credentialed navigation should pass the gate");
+		assert.ok(!page.url().includes("alice"), "credentials are stripped from the visible URL");
+
+		// A later navigation to the same origin carries no credentials, yet the
+		// stored ones answer the challenge so the prompt never blocks it.
+		await pageAction(page, navigate(`http://${base}/elsewhere`), "/tmp");
+		assert.match(await page.content(), /Secret/, "stored credentials answer the later prompt");
+	} finally {
+		await browser?.close();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
+
+test("basic auth: credentials are scoped to their origin and never sent to another", async () => {
+	const gated = protectedOrigin("alice", "s3cret");
+	let sawHeader: string | undefined = "unset";
+	const other = createServer((req, res) => {
+		sawHeader = req.headers.authorization;
+		res.writeHead(200, { "content-type": "text/html" });
+		res.end("<h1>Open</h1>");
+	});
+	const gatedPort = await listen(gated);
+	const otherPort = await listen(other);
+	let browser: Browser | undefined;
+	try {
+		browser = await launch();
+		const page = await (await browser.newContext()).newPage();
+
+		// Authenticate to the gated origin.
+		await pageAction(page, navigate(`http://alice:s3cret@127.0.0.1:${gatedPort}/`), "/tmp");
+		assert.match(await page.content(), /Secret/);
+
+		// A different origin (different port) loads normally and receives no injected header.
+		await pageAction(page, navigate(`http://127.0.0.1:${otherPort}/`), "/tmp");
+		assert.match(await page.content(), /Open/);
+		assert.equal(sawHeader, undefined, "credentials must not leak to another origin");
+	} finally {
+		await browser?.close();
+		await new Promise<void>((resolve) => gated.close(() => resolve()));
+		await new Promise<void>((resolve) => other.close(() => resolve()));
 	}
 });

@@ -2,8 +2,50 @@ import { createWriteStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import type { Page, Request } from "playwright";
+import type { BrowserContext, Page, Request } from "playwright";
 import type { Command, Panel, Point, Region, Reply } from "./protocol.ts";
+
+// HTTP basic auth: Chromium rejects credentials embedded in a navigation URL with
+// ERR_INVALID_AUTH_CREDENTIALS, and in headless mode the auth prompt can't be answered
+// interactively. Instead, remember user:pass per origin and inject an Authorization header on
+// every request to that origin, so the challenge is answered before the prompt appears — on
+// later navigations and sub-resources for which no credentials are supplied too.
+
+/**
+ * Pull HTTP Basic credentials out of a navigation URL: the origin whose challenge they answer and
+ * the `Authorization` header to send, with the credentials stripped from the URL in place. `null`
+ * when the URL carries none. Exported for tests.
+ */
+export function basicAuthHeader(url: URL): { origin: string; header: string } | null {
+	if (!url.username && !url.password) return null;
+	const raw = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
+	const header = `Basic ${Buffer.from(raw).toString("base64")}`;
+	const origin = url.origin;
+	url.username = "";
+	url.password = "";
+	return { origin, header };
+}
+
+const basicAuth = new WeakMap<BrowserContext, Map<string, string>>();
+const routed = new WeakSet<BrowserContext>();
+async function applyBasicAuth(page: Page, url: URL) {
+	const taken = basicAuthHeader(url);
+	if (!taken) return;
+	const context = page.context();
+	let origins = basicAuth.get(context);
+	if (!origins) {
+		origins = new Map();
+		basicAuth.set(context, origins);
+	}
+	origins.set(taken.origin, taken.header);
+	if (routed.has(context)) return;
+	routed.add(context);
+	await context.route("**/*", async (route) => {
+		const header = basicAuth.get(context)?.get(new URL(route.request().url()).origin);
+		if (!header) return route.continue();
+		await route.continue({ headers: { ...route.request().headers(), authorization: header } });
+	});
+}
 
 // Track requests from their start, not just their response: a request made during
 // takeover can complete after the agent has been allowed back in.
@@ -120,6 +162,7 @@ export async function pageAction(page: Page, command: Command, folder: string, s
 			const url = new URL(command.url);
 			if (!["http:", "https:"].includes(url.protocol) && url.href !== "about:blank")
 				throw new Error("Only HTTP and HTTPS URLs are allowed");
+			await applyBasicAuth(page, url);
 			await page.goto(url.href, navigation);
 			break;
 		}
