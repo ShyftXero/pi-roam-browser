@@ -4,7 +4,7 @@
 
 ### Added
 
-- HTTP Basic authentication: credentials embedded in a navigation URL (`https://user:pass@host/`) answer the origin's challenge instead of failing with `ERR_INVALID_AUTH_CREDENTIALS`. The credentials are stripped from the visible URL, remembered per origin and injected as an `Authorization` header on later navigations and sub-resources, so the headless prompt never blocks. Credentials never leak to another origin.
+- HTTP authentication: credentials in a navigation URL (`https://user:pass@host/`) answer that origin's challenge instead of failing with `ERR_INVALID_AUTH_CREDENTIALS`. They are removed from the visible URL and are not sent to hosts the origin redirects to.
 
 ### Fixed
 

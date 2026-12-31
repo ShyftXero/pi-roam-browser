@@ -2,48 +2,50 @@ import { createWriteStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import type { BrowserContext, Page, Request } from "playwright";
+import type { Page, Request } from "playwright";
 import type { Command, Panel, Point, Region, Reply } from "./protocol.ts";
 
-// HTTP basic auth: Chromium rejects credentials embedded in a navigation URL with
-// ERR_INVALID_AUTH_CREDENTIALS, and in headless mode the auth prompt can't be answered
-// interactively. Instead, remember user:pass per origin and inject an Authorization header on
-// every request to that origin, so the challenge is answered before the prompt appears — on
-// later navigations and sub-resources for which no credentials are supplied too.
+export type Credentials = Map<string, { username: string; password: string }>;
 
-/**
- * Pull HTTP Basic credentials out of a navigation URL: the origin whose challenge they answer and
- * the `Authorization` header to send, with the credentials stripped from the URL in place. `null`
- * when the URL carries none. Exported for tests.
- */
-export function basicAuthHeader(url: URL): { origin: string; header: string } | null {
-	if (!url.username && !url.password) return null;
-	const raw = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
-	const header = `Basic ${Buffer.from(raw).toString("base64")}`;
-	const origin = url.origin;
-	url.username = "";
-	url.password = "";
-	return { origin, header };
+function decode(value: string) {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
 }
 
-const basicAuth = new WeakMap<BrowserContext, Map<string, string>>();
-const routed = new WeakSet<BrowserContext>();
-async function applyBasicAuth(page: Page, url: URL) {
-	const taken = basicAuthHeader(url);
-	if (!taken) return;
-	const context = page.context();
-	let origins = basicAuth.get(context);
-	if (!origins) {
-		origins = new Map();
-		basicAuth.set(context, origins);
-	}
-	origins.set(taken.origin, taken.header);
-	if (routed.has(context)) return;
-	routed.add(context);
-	await context.route("**/*", async (route) => {
-		const header = basicAuth.get(context)?.get(new URL(route.request().url()).origin);
-		if (!header) return route.continue();
-		await route.continue({ headers: { ...route.request().headers(), authorization: header } });
+/** Move user:pass out of a URL and keep it until its origin asks. */
+export function takeCredentials(value: string, credentials: Credentials) {
+	const url = new URL(value);
+	if (!url.username && !url.password) return value;
+	credentials.set(url.origin, { username: decode(url.username), password: decode(url.password) });
+	url.username = "";
+	url.password = "";
+	return url.href;
+}
+
+// Answer the challenge itself rather than adding an Authorization header to requests: an added
+// header follows redirects to other hosts, while Chromium only sends an answer to the origin that
+// asked. It also remembers accepted answers, so only documents need watching.
+export async function answerChallenges(page: Page, credentials: Credentials) {
+	const session = await page.context().newCDPSession(page);
+	session.on("Fetch.requestPaused", ({ requestId }) => {
+		void session.send("Fetch.continueRequest", { requestId }).catch(() => {});
+	});
+	session.on("Fetch.authRequired", ({ requestId, authChallenge: { origin } }) => {
+		const known = credentials.get(origin);
+		credentials.delete(origin); // Wrong credentials fail the second time.
+		void session
+			.send("Fetch.continueWithAuth", {
+				requestId,
+				authChallengeResponse: known ? { response: "ProvideCredentials", ...known } : { response: "Default" },
+			})
+			.catch(() => {});
+	});
+	await session.send("Fetch.enable", {
+		handleAuthRequests: true,
+		patterns: [{ urlPattern: "*", resourceType: "Document" }],
 	});
 }
 
@@ -162,7 +164,6 @@ export async function pageAction(page: Page, command: Command, folder: string, s
 			const url = new URL(command.url);
 			if (!["http:", "https:"].includes(url.protocol) && url.href !== "about:blank")
 				throw new Error("Only HTTP and HTTPS URLs are allowed");
-			await applyBasicAuth(page, url);
 			await page.goto(url.href, navigation);
 			break;
 		}
